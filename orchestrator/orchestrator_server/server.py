@@ -9,7 +9,10 @@ A pair is an LLM, a RAG or both:
        other servers the RAG declares in "services" of its /health (e.g. vllm_reranker) are started too
 Loading a pair: stop the RAG containers of the other RAGs, unload the other models of Ollama, start the RAG container
 and wait for its /health, load the model in Ollama (keep_alive) or start vLLM and wait until it serves the model; vLLM
-is stopped for every pair that does not use it. Whisper, TTS, RASA and the LLM server are not
+is stopped for every pair that does not use it. A RAG with generator_backend vllm starts vLLM together with its
+container (both take minutes). Before a model is loaded the page cache of the model files is dropped: on the Spark
+CUDA does not count it as free memory (vLLM: out of memory; Ollama: the model on the CPU, checked with size_vram).
+Whisper, TTS, RASA and the LLM server are not
 touched. After the load the clients use the pair through the LLM server: POST /chat with "rag": "<rag>", or with
 "llm": "<llm>" for a pair without RAG.
 
@@ -29,6 +32,7 @@ Run: python -m orchestrator_server [--port ...] (PYTHONPATH: common and orchestr
 """
 import json
 import logging
+import os
 import re
 import subprocess
 import threading
@@ -138,32 +142,46 @@ class Orchestrator:
                 self.script(script, "stop", service)
 
     def start_service(self, name: str):
+        """Starts a service and waits for it. A container that stops while starting (e.g. CUDA out of memory with a
+        page cache of tens of GB) is started once more, after dropping the page cache of the models."""
         if name not in self.SERVICES:
             raise LoadError(f"unknown service {name} declared by the RAG: {sorted(self.SERVICES)}")
         script, service, container, _ = self.SERVICES[name]
         if self.service_ready(name):
             return
-        if not self.container_running(container):
-            log.info("starting %s", name)
-            subprocess.run(["docker", "rm", "-f", container], capture_output=True)  # a stopped container
-            self.script(script, "start", service)
-        start = time.monotonic()
-        while time.monotonic() - start < self.cfg.vllm_timeout:
-            if self.service_ready(name):
-                return
+        for attempt in (1, 2):
             if not self.container_running(container):
-                raise LoadError(f"{container} stopped while starting: bash {script} logs {service}")
-            time.sleep(3)
-        raise LoadError(f"{name} not ready after {self.cfg.vllm_timeout:.0f} s: bash {script} logs {service}")
+                log.info("starting %s%s", name, "" if attempt == 1 else " (second attempt)")
+                subprocess.run(["docker", "rm", "-f", container], capture_output=True)  # a stopped container
+                self.drop_model_cache()
+                self.script(script, "start", service)
+            start = time.monotonic()
+            while time.monotonic() - start < self.cfg.vllm_timeout:
+                if self.service_ready(name):
+                    return
+                if not self.container_running(container):
+                    break
+                time.sleep(3)
+            else:
+                raise LoadError(f"{name} not ready after {self.cfg.vllm_timeout:.0f} s: bash {script} logs {service}")
+            last = subprocess.run(["docker", "logs", "--tail", "1", container], capture_output=True, text=True)
+            log.warning("%s stopped while starting: %s", container, (last.stderr or last.stdout).strip()[-200:])
+        raise LoadError(f"{container} stopped while starting, twice: bash {script} logs {service}")
+
+    def launch_vllm(self, model: str):
+        """Starts the container of vLLM, without waiting for it (it loads while the RAG container starts)."""
+        if model in (self.vllm_models() or []) or self.container_running("vllm_server"):
+            return
+        log.info("starting vLLM for %s", model)
+        subprocess.run(["docker", "rm", "-f", "vllm_server"], capture_output=True)  # a stopped container
+        self.drop_model_cache()
+        self.script("vllm/docker/run.bash", "start", "engine")
 
     def start_vllm(self, model: str):
         """Starts vLLM (if needed) and waits until it serves the model: minutes (compile caches in ari-vllm-cache)."""
         if model in (self.vllm_models() or []):
             return
-        if not self.container_running("vllm_server"):
-            log.info("starting vLLM for %s", model)
-            subprocess.run(["docker", "rm", "-f", "vllm_server"], capture_output=True)  # a stopped container
-            self.script("vllm/docker/run.bash", "start", "engine")
+        self.launch_vllm(model)
         start = time.monotonic()
         while time.monotonic() - start < self.cfg.vllm_timeout:
             served = self.vllm_models()
@@ -216,25 +234,106 @@ class Orchestrator:
                 time.sleep(2)
             raise LoadError(f"Ollama does not answer at {self.cfg.ollama_url}")
 
-    def unload_models(self, keep: str = ""):
-        for model in self.ollama_models() or []:
-            if model != keep:
-                log.info("unloading %s from Ollama", model)
-                http_json(f"{self.cfg.ollama_url}/api/generate", {"model": model, "keep_alive": 0}, timeout=60)
+    @staticmethod
+    def meminfo_gb(key: str) -> float:
+        """A field of /proc/meminfo in GB (the memory of the Spark is shared by CPU and GPU)."""
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith(key + ":"):
+                    return int(line.split()[1]) / 1e6
+        return 0.0
+
+    def available_gb(self) -> float:
+        return self.meminfo_gb("MemAvailable")
+
+    # files of the models (relative to ari_servers): their pages in the page cache count as "available" for Linux,
+    # but not as free memory for CUDA. A model started with tens of GB of cache can fail (vLLM: CUDA out of memory)
+    # or go to the CPU (Ollama: size_vram 0, answers in minutes)
+    MODEL_DIRS = ("models/ollama", "models/vllm", "models/rag", "models/whisper")
+
+    def drop_model_cache(self):
+        """Drops the pages of the model files from the page cache (posix_fadvise DONTNEED, no root needed). The models
+        already loaded keep their own memory: only the copies of their files in the cache go away."""
+        start, free, files = time.monotonic(), self.meminfo_gb("MemFree"), 0
+        for name in self.MODEL_DIRS:
+            for directory, _, names in os.walk(self.root / name):
+                for file_name in names:
+                    try:
+                        fd = os.open(os.path.join(directory, file_name), os.O_RDONLY)
+                    except OSError:
+                        continue
+                    try:
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                        files += 1
+                    except OSError:
+                        pass
+                    finally:
+                        os.close(fd)
+        log.info("page cache of the models dropped (%d files, %.1f s): free memory %.0f -> %.0f GB", files,
+                 time.monotonic() - start, free, self.meminfo_gb("MemFree"))
+
+    def rag_generator_backend(self, rag: str) -> str:
+        """generator_backend of the section rag_<name> of servers.yaml: known before the RAG container answers."""
+        return str((read_config_file().get(f"rag_{rag}") or {}).get("generator_backend", ""))
+
+    def unload_models(self, keep: str = "", timeout: float = 60.0):
+        unloaded = [m for m in self.ollama_models() or [] if m != keep]
+        for model in unloaded:
+            log.info("unloading %s from Ollama", model)
+            http_json(f"{self.cfg.ollama_url}/api/generate", {"model": model, "keep_alive": 0}, timeout=60)
+        if not unloaded:
+            return
+        # keep_alive 0 replies at once, the runner frees the memory seconds later: wait for it, or the next step
+        # (vllm/docker/run.bash checks the free memory) would fail
+        start = time.monotonic()
+        while time.monotonic() - start < timeout and set(unloaded) & set(self.ollama_models() or []):
+            time.sleep(0.5)
+        previous = self.available_gb()
+        while time.monotonic() - start < timeout:
+            time.sleep(1.0)
+            now = self.available_gb()
+            if now - previous < 0.5:  # stable: the memory is free
+                break
+            previous = now
+        log.info("Ollama unloaded in %.1f s, %.0f GB available", time.monotonic() - start, self.available_gb())
+
+    def ollama_gpu_share(self, model: str) -> float:
+        """Share of the model of Ollama in the memory of the GPU (size_vram / size of /api/ps), 0 if not loaded."""
+        try:
+            for m in http_json(f"{self.cfg.ollama_url}/api/ps").get("models", []):
+                if m.get("name") == model and m.get("size"):
+                    return m.get("size_vram", 0) / m["size"]
+        except (OSError, ValueError):
+            pass
+        return 0.0
 
     def load_model(self, model: str, options: dict):
-        """Loads the model in Ollama with the context of its requests (another num_ctx would load it again)."""
+        """Loads the model in Ollama with the context of its requests (another num_ctx would load it again). It must
+        be all on the GPU: Ollama puts it on the CPU, without errors, when CUDA sees too little free memory (page
+        cache): then it is unloaded and loaded once more after dropping the cache."""
         body = {"model": model, "keep_alive": self.cfg.keep_alive}
         if options.get("num_ctx"):
             body["options"] = {"num_ctx": int(options["num_ctx"])}
-        log.info("loading %s in Ollama (%s)", model, body.get("options", {}))
-        try:
-            http_json(f"{self.cfg.ollama_url}/api/generate", body, timeout=self.cfg.model_timeout)
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode(errors="replace")[:300]
-            raise LoadError(f"Ollama could not load {model} (bash ollama/docker/run.bash pull {model}): {detail}")
-        except OSError as e:
-            raise LoadError(f"Ollama could not load {model}: {e}")
+        for attempt in (1, 2):
+            if self.ollama_gpu_share(model) < 0.99:
+                self.drop_model_cache()
+            log.info("loading %s in Ollama (%s)%s", model, body.get("options", {}),
+                     "" if attempt == 1 else " (second attempt)")
+            try:
+                http_json(f"{self.cfg.ollama_url}/api/generate", body, timeout=self.cfg.model_timeout)
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode(errors="replace")[:300]
+                raise LoadError(f"Ollama could not load {model} (bash ollama/docker/run.bash pull {model}): {detail}")
+            except OSError as e:
+                raise LoadError(f"Ollama could not load {model}: {e}")
+            share = self.ollama_gpu_share(model)
+            if share >= 0.99:
+                return
+            log.warning("%s loaded with %.0f%% on the GPU: unloading it", model, 100 * share)
+            self.unload_models()
+        raise LoadError(f"Ollama loaded {model} with only {100 * share:.0f}% on the GPU, twice: too little free memory, "
+                        f"or Ollama lost the GPU (after a systemctl daemon-reload: `docker exec ollama_server "
+                        f"nvidia-smi` fails), then `docker restart ollama_server`")
 
     # --- requests
 
@@ -267,6 +366,12 @@ class Orchestrator:
                     self.stop_services()
                 if llm and not llm.startswith("vllm:"):
                     self.stop_vllm()
+                # a RAG that answers with vLLM: vLLM starts now, while the RAG container starts (minutes both)
+                if rag and self.rag_generator_backend(rag) == "vllm" and (not llm or llm.startswith("vllm:")):
+                    if self.ollama_models() is not None:
+                        self.unload_models()
+                    vllm_model = (read_config_file().get("vllm") or {}).get("served_model", "qwen3.6-nvfp4")
+                    self.launch_vllm(llm.partition(":")[2] or vllm_model)
                 if rag:
                     health = self.start_rag(rag)
                     services = list(health.get("services") or [])
