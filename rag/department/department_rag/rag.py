@@ -75,9 +75,10 @@ class DepartmentRag(Rag):
         return Retrieval(chunks=chunks, system=system.content, user=user.content, info=info)
 
     def generator(self) -> Generator:
-        # the num_ctx of the calls of the RAG: a different value makes Ollama load the model again
+        # the num_ctx of the calls of the RAG: a different value makes Ollama load the model again. url: the Ollama of
+        # this RAG, for the LLM server (also on the other Spark of the cluster)
         return Generator(self.cfg.generator_backend, self.cfg.generator_model, self.cfg.temperature,
-                         self.cfg.max_new_tokens, {"num_ctx": self.cfg.num_ctx})
+                         self.cfg.max_new_tokens, {"num_ctx": self.cfg.num_ctx, "url": self.cfg.ollama_url})
 
     def describe(self) -> dict:
         e = self.engine

@@ -76,6 +76,16 @@ class ActionGreet(Action):
 
         return [AllSlotsReset()]
 
+def answer_details(reply: dict) -> dict:
+    """What a client may show of a reply of the LLM server besides the text: model, RAG, sources (rag_info.sources and
+    the sources of the chunks, without their text), times."""
+    return {"answer": {"text": reply.get("text", ""), "model": reply.get("model"), "rag": reply.get("rag"),
+                       "rag_info": {"sources": (reply.get("rag_info") or {}).get("sources") or []},
+                       "chunks": [{"source": c.get("source", "")} for c in reply.get("chunks") or []
+                                  if isinstance(c, dict)],
+                       "total_s": reply.get("total_s")}}
+
+
 class ActionSocial(Action):
 
     def __init__(self):
@@ -94,13 +104,18 @@ class ActionSocial(Action):
         if DEBUG:
             with open("prompt.txt", "w") as f:
                 f.write(usr_message)
-        # medical questions: RAG on the diabetology/cardiology documents as llm.rag of the LLM server says
-        definition = llm_client.chat(tracker.sender_id, usr_message, system=self.TextManager.get_prompt("Medical Prompt"))
+        # the answer of the pair active in the orchestrator: ChatGPT (medical questions: RAG on the diabetology and
+        # cardiology documents as llm.rag of the LLM server says) or the RAG chosen with POST /load (its own prompt)
+        reply = llm_client.chat_reply(tracker.sender_id, usr_message,
+                                      system=self.TextManager.get_prompt("Medical Prompt"))
+        definition = reply.get("text", "")
 
         try:
             if definition != "":
                 #dispatcher.utter_message(text=f"I know that {definition.lower()} Is it right?")
-                dispatcher.utter_message(text=definition)
+                # custom: the reply for the clients that show it (the tablet of the secretary demo: the answer with its
+                # formatting and its sources); the text is the same
+                dispatcher.utter_message(text=definition, json_message=answer_details(reply))
             else:
                 dispatcher.utter_message(text=self.TextManager.get_phrase("So1"))        
         except Exception as e:

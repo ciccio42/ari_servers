@@ -116,9 +116,10 @@ class HighLevelUnisaRag(Rag):
 
     def generator(self) -> Generator:
         if self.cfg.generator_backend == "vllm":  # reasoning off, as the calls of the RAG (chat_template_kwargs)
-            options = {"enable_thinking": self.cfg.thinking}
+            options = {"enable_thinking": self.cfg.thinking, "url": self.cfg.vllm_url}
         else:  # think off and the num_ctx of the calls of the RAG: another value makes Ollama load the model again
-            options = {"num_ctx": self.cfg.num_ctx, "think": self.cfg.thinking}
+            options = {"num_ctx": self.cfg.num_ctx, "think": self.cfg.thinking, "url": self.cfg.ollama_url}
+        # url: the engine of this RAG, for the LLM server (also on the other Spark of the cluster)
         return Generator(self.cfg.generator_backend, self.cfg.generator_model, self.cfg.temperature,
                          self.cfg.max_new_tokens, options)
 

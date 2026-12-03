@@ -84,9 +84,11 @@ class DepartmentOfficeRag(Rag):
                          drop_patterns=[_CITAZIONE_REGISTRO.pattern], info=info)
 
     def generator(self) -> Generator:
-        # think off, the same num_ctx of the planner: a different value makes Ollama load the model again
+        # think off, the same num_ctx of the planner: a different value makes Ollama load the model again. url: the
+        # Ollama of this RAG, for the LLM server (also on the other Spark of the cluster)
         return Generator(self.cfg.generator_backend, self.cfg.generator_model, self.cfg.temperature,
-                         self.cfg.max_new_tokens, {"num_ctx": self.cfg.num_ctx, "think": False})
+                         self.cfg.max_new_tokens, {"num_ctx": self.cfg.num_ctx, "think": False,
+                                                   "url": self.cfg.ollama_url})
 
     def describe(self) -> dict:
         available = modelli_disponibili(self.cfg.ollama_url, timeout=2.0)

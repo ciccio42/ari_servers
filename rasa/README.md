@@ -35,8 +35,11 @@ during the generation of the answers of the social bot.
 
 ## Answers of the social bot
 `action_social` (general and medical questions, and the intent `personal_request`) and `action_gpt_4o` (questions
-about the scene, with the image of the camera) ask the [LLM server](../llm/README.md) through
-`actions/llm_client.py`, with `conversation_id` = the sender of the tracker. Model, RAG, OpenAI key and history are
+about the scene, with the image of the camera) ask the [orchestrator](../orchestrator/README.md#routing-of-the-questions)
+through `actions/llm_client.py` (`LLM_URL`), with `conversation_id` = the sender of the tracker: it forwards them to
+the [LLM server](../llm/README.md) with the active pair (ChatGPT, or the RAG chosen with `POST :8040/load`), so the
+actions do not know which RAG answers. `action_social` attaches the reply of the LLM server (model, RAG, sources) in
+the `custom` part of its message (`{"answer": {...}}`): the tablet of the secretary demo shows it. Model, RAG, OpenAI key and history are
 configured there; the prompts stay here (`phrases_rasa.yml`: "Medical Prompt"). If the LLM server does
 not answer, the actions answer with their courtesy phrase (`So1`) and the dialogue goes on.
 

@@ -11,6 +11,7 @@
 #   list    models present
 #
 # Configuration: section ollama of config/servers.yaml (url, num_ctx, keep_alive, think). OLLAMA_IMAGE: another image.
+# ARI_BIND_HOST: address to listen on (default 127.0.0.1; 0.0.0.0 on the second Spark of the cluster).
 
 COMMAND=$1
 shift || { sed -n 5,12p "$0"; exit 1; }
@@ -25,15 +26,20 @@ CONFIG=$ROOT_DIR/${ARI_SERVERS_CONFIG:-config/servers.yaml}
 URL=$(python3 -c 'import sys, yaml; print(((yaml.safe_load(open(sys.argv[1])) or {}).get("ollama") or {}).get("url", "http://localhost:11500"))' "$CONFIG")
 HOST_PORT=${URL#*://}
 PORT=${HOST_PORT##*:}
+# keep_alive of the section ollama: also the default of the requests that do not give it (the calls of the RAGs)
+KEEP_ALIVE=$(python3 -c 'import sys, yaml; print(((yaml.safe_load(open(sys.argv[1])) or {}).get("ollama") or {}).get("keep_alive", "2h"))' "$CONFIG")
+# address Ollama listens on: 127.0.0.1, only this machine. 0.0.0.0 on the second Spark of the cluster, whose Ollama
+# is used by the LLM server of the first one (run_servers.bash sets ARI_BIND_HOST there)
+BIND_HOST=${ARI_BIND_HOST:-127.0.0.1}
 
 case "$COMMAND" in
     start)
         mkdir -p "$ROOT_DIR/models/ollama"
-        # 127.0.0.1: only the servers of this machine (network host). NUM_PARALLEL 1: one request at a time, as the
-        # execution lock of the servers. CONTEXT_LENGTH: default context, the requests of the RAG give their own
+        # network host on BIND_HOST. NUM_PARALLEL 1: one request at a time, as the execution lock of the servers.
+        # CONTEXT_LENGTH: default context, the requests of the RAG give their own
         docker run -d --restart unless-stopped --name "$CONTAINER" --gpus=all --network=host \
-            -e OLLAMA_HOST="127.0.0.1:$PORT" -e OLLAMA_MODELS=/models -e OLLAMA_NUM_PARALLEL=1 \
-            -e OLLAMA_KEEP_ALIVE=2h -e OLLAMA_CONTEXT_LENGTH=16384 \
+            -e OLLAMA_HOST="$BIND_HOST:$PORT" -e OLLAMA_MODELS=/models -e OLLAMA_NUM_PARALLEL=1 \
+            -e OLLAMA_KEEP_ALIVE="$KEEP_ALIVE" -e OLLAMA_CONTEXT_LENGTH=16384 \
             -v "$ROOT_DIR/models/ollama":/models "$IMAGE" || exit 1
         echo "Ollama at $URL: bash $0 status"
         ;;

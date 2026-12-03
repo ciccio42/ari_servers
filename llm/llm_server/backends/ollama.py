@@ -3,9 +3,11 @@ native API (POST /api/chat), the only one that accepts the context length (num_c
 
 It is the generator of the local RAGs: rag/department_office answers with qwen3.6:35b-a3b-q8_0, as in the
 evaluations of rag_unisa. The model is LLMConfig.model; the other parameters are in the section `ollama` of
-config/servers.yaml (env OLLAMA_<FIELD>), the RAG servers can override them (options of their generator).
+config/servers.yaml (env OLLAMA_<FIELD>), the RAG servers can override them (options of their generator), also
+the url: the Ollama of a RAG can run on the other Spark of the cluster.
 Standard library only.
 """
+import dataclasses
 import json
 import logging
 import time
@@ -37,6 +39,8 @@ class OllamaBackend(ChatBackend):
         super().__init__(cfg)
         self.ollama = config.load(OllamaConfig, "ollama", "OLLAMA", argv=[])
         self.options = dict(options or {})  # num_ctx, think, keep_alive of a RAG: they override the section ollama
+        if self.options.get("url"):  # the Ollama of the RAG, e.g. on the other Spark of the cluster
+            self.ollama = dataclasses.replace(self.ollama, url=str(self.options["url"]))
 
     def _option(self, name):
         return self.options.get(name, getattr(self.ollama, name))

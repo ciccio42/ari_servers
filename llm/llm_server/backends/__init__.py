@@ -11,7 +11,7 @@ BACKENDS = {backend.name: backend for backend in (ChatGPTBackend, OllamaBackend,
 
 
 def create(cfg, options: dict = None) -> ChatBackend:
-    """The backend cfg.backend with the model cfg.model; options: of the generator of a RAG (ollama only)."""
+    """The backend cfg.backend with the model cfg.model; options: of the generator of a RAG (ollama and vllm)."""
     if cfg.backend not in BACKENDS:
         raise ValueError(f"backend {cfg.backend} not available: {sorted(BACKENDS)}")
     if options:

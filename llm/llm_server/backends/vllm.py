@@ -3,8 +3,10 @@
 It is the generator of the high_level_unisa RAG: Qwen3.6-35B-A3B in NVFP4 (served as qwen3.6-nvfp4), with the final
 configuration of the repository high-level-unisa (doc/resoconto_attivita_5.pdf, test_baseline/sistema.sh): temperature 0,
 reasoning off (chat_template_kwargs enable_thinking false). The model is LLMConfig.model (the served name); the address and the
-settings of the server are in the section `vllm` of config/servers.yaml (env VLLM_<FIELD>). Standard library only.
+settings of the server are in the section `vllm` of config/servers.yaml (env VLLM_<FIELD>); the generator of a RAG can
+give its own url (option url: the engine of the RAG, e.g. on the other Spark of the cluster). Standard library only.
 """
+import dataclasses
 import json
 import logging
 import time
@@ -49,6 +51,8 @@ class VllmBackend(ChatBackend):
         super().__init__(cfg)
         self.vllm = config.load(VllmConfig, "vllm", "VLLM", argv=[])
         self.options = dict(options or {})  # enable_thinking of a RAG: overrides the section vllm
+        if self.options.get("url"):  # the engine of the RAG, e.g. on the other Spark of the cluster
+            self.vllm = dataclasses.replace(self.vllm, url=str(self.options["url"]))
 
     def available(self, timeout: float = 5.0):
         """Models served by vLLM, None if it does not answer."""

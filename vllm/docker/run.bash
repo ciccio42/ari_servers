@@ -18,6 +18,8 @@
 # Configuration: sections vllm and vllm_reranker of config/servers.yaml. Memory (sistema.sh): the engine reserves
 # gpu_memory_utilization of the WHOLE memory, shared by CPU and GPU (0.40: about 49 GB); start refuses to run with less
 # than gpu_memory_utilization x total + reserve_gb available (26 GB, as RISERVA_GB of sistema.sh).
+# ARI_BIND_HOST: address to listen on (default 127.0.0.1; 0.0.0.0 on the second Spark of the cluster, whose engine is
+# used by the LLM server of the first one: run_servers.bash sets it there). The port is the one of the url.
 
 COMMAND=$1
 SERVICE=${2:-engine}
@@ -62,6 +64,7 @@ case "$SERVICE" in
 esac
 HOSTPORT=${URL#*://}
 PORT=${HOSTPORT##*:}
+BIND_HOST=${ARI_BIND_HOST:-127.0.0.1}
 HF_DIR=$ROOT_DIR/$HF_HOME_DIR   # HF_HOME: hub/models--<org>--<name>/snapshots/<revision>
 MODEL_DIR=$HF_DIR/hub/models--${MODEL//\//--}
 
@@ -94,9 +97,9 @@ case "$COMMAND" in
             echo "only ${AVAILABLE} GB of memory available, $CONTAINER needs $NEEDED: unload the other models" >&2
             exit 1
         fi
-        # network host on 127.0.0.1 as the other servers (there: -p 127.0.0.1:<port>:8000)
+        # network host on 127.0.0.1 as the other servers (there: -p 127.0.0.1:<port>:8000), or on ARI_BIND_HOST
         if [ "$SERVICE" = engine ]; then
-            ARGS=(--model "/modello/snapshots/$SNAP" --served-model-name "$SERVED" --host 127.0.0.1 --port "$PORT"
+            ARGS=(--model "/modello/snapshots/$SNAP" --served-model-name "$SERVED" --host "$BIND_HOST" --port "$PORT"
                   --trust-remote-code --quantization modelopt --moe-backend marlin --attention-backend flashinfer
                   --kv-cache-dtype fp8 --gpu-memory-utilization "$MEM" --max-model-len "$MAX_LEN"
                   --max-num-seqs "$MAX_SEQS" --max-num-batched-tokens "$MAX_BATCHED")
@@ -111,7 +114,7 @@ case "$COMMAND" in
                 -v "$MODEL_DIR":/modello:ro -v "$CACHE":/root/.cache \
                 -e CUTE_DSL_ARCH=sm_121a -e FLASHINFER_DISABLE_VERSION_CHECK=1 \
                 "$IMAGE" --model "/modello/snapshots/$SNAP" --served-model-name "$SERVED" \
-                --host 127.0.0.1 --port "$PORT" --runner pooling \
+                --host "$BIND_HOST" --port "$PORT" --runner pooling \
                 --gpu-memory-utilization "$MEM" --max-model-len "$MAX_LEN" --max-num-seqs "$MAX_SEQS" \
                 --kv-cache-memory-bytes "$KV_BYTES" || exit 1
         fi

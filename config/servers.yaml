@@ -2,8 +2,33 @@
 # config dataclass. Environment (<PREFIX>_<FIELD>) and command line (--<field>) override these values.
 # Relative paths are relative to ari_servers (WORKSPACE, /workspace in the containers).
 
+# Cluster of two DGX Spark on the cable of the cluster (NVIDIA Sync): the memory of one Spark does not hold the models
+# of the three RAGs, two Sparks hold all of them at the same time. This Spark (ari-rag-centrale, the only one on the
+# network of the lab) runs `local`; the second one (ari-rag-saggese, `host` on the cable of the cluster) runs `remote`,
+# started by run_servers.bash over SSH from its copy of ari_servers (`dir`, relative to the home; code and this file
+# copied at every start, models and data with `bash run_servers.bash sync`). The LLM server asks the RAGs and the
+# engines of the second Spark at `host` (llm.rag_servers, ollama_url / vllm_url of the RAGs); the clients outside reach
+# them at the address of this Spark, same ports (port forwarding: cluster/network_central.bash).
+# Memory (from 01/12/2026): here Whisper, TTS, Rasa, LLM server, department (Ollama q8_0, 33 GB) and the RAG servers
+# of department_office and high_level_unisa with the reranker of high_level_unisa (search in the documents, about 23 GB);
+# there only the two big models: vLLM of high_level_unisa (gpu_memory_utilization 0.30, about 40 GB) and Ollama with
+# the model of department_office (q8_0, about 40 GB). The RAG servers call those models over the cable of the cluster
+# (about 1.4 ms per request). Before, the RAG servers and the reranker ran there too and left about 6 GB free. host empty: one Spark, the RAGs loaded one at a time by the
+# orchestrator (remove `cluster` and put back the addresses localhost below). With host the orchestrator loads nothing:
+# POST /load only chooses the active RAG (all of them stay loaded)
+cluster:
+  host: 10.100.8.1                 # second Spark, first link of the cable of the cluster (enp1s0f0np0)
+  name: saggese                    # its servers on the command line: bash run_servers.bash logs saggese:ollama
+  dir: ARI-DEMO/ari_servers
+  # orchestrator: routes the questions of Rasa to the active pair; in the cluster /load only chooses it, stops nothing
+  local: [whisper, ollama, rag_department, vllm_reranker, rag_high_level_unisa, rag_department_office, llm, tts, rasa,
+          orchestrator]
+  # the vLLM engine first: it needs gpu_memory_utilization x total + reserve_gb of memory available when it starts
+  remote: [vllm, ollama]
+
 # No concurrent executions: the servers share this lock, one request at a time among all of them (also in different
-# containers: they all mount ari_servers). Empty: disabled. Env: ARI_EXECUTION_LOCK
+# containers: they all mount ari_servers). Empty: disabled. Env: ARI_EXECUTION_LOCK. In the cluster every Spark has its
+# own lock (its own GPU)
 execution_lock: run/execution.lock
 
 # <WHISPER_PORT>: speech to text. Env WHISPER_<FIELD>, e.g. WHISPER_MODEL=openai/whisper-large-v3
@@ -33,7 +58,8 @@ llm:
   reranker_model: BAAI/bge-reranker-v2-m3
   top_k: 4
   # RAG servers (rag/<name>): a request with "rag": "<name>" asks that server for the context and answers with its
-  # system prompt and its model (the generator of section rag_<name>, e.g. Ollama with qwen3.6)
+  # system prompt and its model (the generator of section rag_<name>, e.g. Ollama with qwen3.6). Cluster: the RAGs of
+  # the second Spark at cluster.host
   rag_servers: "department_office=http://localhost:8030, high_level_unisa=http://localhost:8031, department=http://localhost:8032"
 
 # <TTS_PORT>: text to speech (Piper) for the behaviour trees of ARI: POST /synthesize -> WAV. Env TTS_<FIELD>
@@ -43,6 +69,7 @@ tts:
   voices: "Italian=models/piper/it_IT-paola-medium.onnx, English=models/piper/en_GB-cori-medium.onnx"
   use_cuda: true                   # GPU: ~0.1 s for any length; CPU: 0.08 s (short phrase) - 0.3 s (250 characters)
   exclusive: true                  # take the execution lock during the synthesis
+  max_chars: 6000                  # longer texts: 400 (default 2000: the RAG answers reach 2100 characters)
 
 # ChatGPT backend of the LLM server (llm.backend: openai). Env OPENAI_<FIELD>. The key: only OPENAI_API_KEY in
 # config/secrets.env (not versioned). Commented: the default of the code
@@ -64,20 +91,23 @@ openai:
 ollama:
   url: http://localhost:11500
   num_ctx: 16384                   # context in tokens; a RAG server can give its own
-  keep_alive: 2h
+  keep_alive: -1m                  # -1m: the models stay loaded (cluster: every RAG always ready); one Spark: 2h
   think: false
 
 # vLLM engine (vllm/docker/run.bash, container vllm_server): the model of high_level_unisa with the final
 # configuration of high-level-unisa (doc/resoconto_attivita_5.pdf, test_baseline/sistema.sh), started and stopped by
-# the orchestrator. Backend vllm of the LLM server. Env VLLM_<FIELD>
+# the orchestrator. Backend vllm of the LLM server. Env VLLM_<FIELD>. Cluster: on the second Spark (its port is the one
+# of url), started by run_servers.bash
 vllm:
-  url: http://localhost:8001
+  url: http://10.100.8.1:8001
   image: vllm/vllm-openai:v0.31.0                # 0.31: stable with the MTP in the measures of the report
   cache_volume: ari-vllm-cache-031               # compile caches (Docker volume)
   model: nvidia/Qwen3.6-35B-A3B-NVFP4            # Hugging Face, downloaded in models/vllm (run.bash download)
   revision: 1355db6a052410cfd62085d94b58866fd0f2c3c5
   served_model: qwen3.6-nvfp4
-  gpu_memory_utilization: 0.40                   # of the WHOLE memory (CPU and GPU): about 49 GB; 0.60 no faster
+  # 0.30 (01/12/2026, was 0.40): about 12 GB less, still about 540000 tokens of KV cache (0.40: 1450303, 11 requests
+  # of max_model_len): with 0.40 the second Spark kept about 11 GB available and vLLM died when Ollama loaded its model
+  gpu_memory_utilization: 0.30                   # of the WHOLE memory (CPU and GPU): about 36 GB; 0.60 no faster
   max_model_len: 131072
   max_num_seqs: 16                               # requests together: same throughput as 32, 95th percentile -18%
   max_num_batched_tokens: 8192                   # tokens per step: 4096 and 16384 give no more throughput
@@ -101,8 +131,9 @@ vllm_reranker:
   max_num_seqs: 256
   min_free_gb: 20
 
-# RAG servers (rag/<name>, container rag_<name>, image ari_rag_server). They are started by the orchestrator, one at a
-# time with its model; `bash run_servers.bash start rag` starts all of these instead (memory: one qwen3.6 each)
+# RAG servers (rag/<name>, container rag_<name>, image ari_rag_server). Cluster: all of them started by
+# `bash run_servers.bash start`, each on its Spark (cluster.local / cluster.remote), with its model loaded. One Spark:
+# started by the orchestrator, one at a time with its model
 rag_servers: [department_office, high_level_unisa, department]
 
 # <RAG_PORT>: DIEM department (RAG of the course Generative AI, local version): courses, people, research, calls,
@@ -112,7 +143,9 @@ rag_department:
   port: 8032
   kb_dir: rag_knowledge_base/department          # vectorstore/ (Chroma, 13 collections)
   generator_backend: ollama
-  generator_model: qwen3:30b-a3b-instruct-2507-fp16   # Qwen3-30B-A3B-Instruct-2507 of the original, fp16
+  # q8_0 from 01/12/2026: 32 GB instead of 61 (fp16, the format of the original, still in Ollama: put it back here to
+  # return to it). Also the guardrail, the rewrite and the router of the pipeline use this model
+  generator_model: qwen3:30b-a3b-instruct-2507-q8_0   # Qwen3-30B-A3B-Instruct-2507 of the original, q8_0
   temperature: 0.0
   max_new_tokens: 4096
   num_ctx: 16384
@@ -120,9 +153,13 @@ rag_department:
   use_history: true                              # the original used an empty history at every request (test)
 
 # <ORCHESTRATOR_PORT>: loads on request one pair LLM + RAG at a time (POST /load {"llm", "rag"}), unloading the previous
-# one: RAG containers and models of Ollama. Env ORCHESTRATOR_<FIELD>
+# one: RAG containers and models of Ollama. Env ORCHESTRATOR_<FIELD>. It also routes the questions: the actions of Rasa
+# send POST /chat here (LLM_URL of rasa.env), it forwards them to the LLM server with the active pair (every version of
+# the demo: ARI -> Rasa -> action -> orchestrator -> ChatGPT or the RAG). In the cluster (section cluster with a host)
+# all the RAGs stay loaded: POST /load only chooses the pair (checks it, stops nothing); POST /unload: back to default
 orchestrator:
   port: 8040
+  chat_timeout: 170                # seconds for one answer of the LLM server to POST /chat
   keep_alive: 2h                   # the model loaded stays in memory between the requests
   rag_timeout: 900                 # seconds for a RAG to start (first start: download of its models)
   default_rag: ""                  # pair loaded at the start of the orchestrator, e.g. high_level_unisa
@@ -138,7 +175,7 @@ rag_department_office:
   temperature: 0.1
   max_new_tokens: 1500             # the attendance lists repeat the citation on every line: 800 cut them
   num_ctx: 16384
-  ollama_url: http://localhost:11500             # planner of the registers (questions over many meetings)
+  ollama_url: http://10.100.8.1:11500            # planner of the registers; second Spark of the cluster (also the generator)
   embedding_model: BAAI/bge-m3
   reranker_model: BAAI/bge-reranker-v2-m3
   top_k: 14
@@ -157,8 +194,8 @@ rag_high_level_unisa:
   temperature: 0.0
   max_new_tokens: 4096
   num_ctx: 32768                                 # Ollama only; the longest prompt measured: 17953 tokens
-  ollama_url: http://localhost:11500
-  vllm_url: http://localhost:8001
+  ollama_url: http://10.100.8.1:11500            # second Spark of the cluster: the LLM server generates there too
+  vllm_url: http://10.100.8.1:8001
   # retrieval of the final configuration (PIPELINE_ENV of sistema.sh)
   reranker_backend: vllm                         # vllm_reranker above; locale: CrossEncoder in the RAG
   reranker_url: http://localhost:8002/rerank
@@ -173,3 +210,6 @@ rasa:
   # false: the social action calls the LLM server, which takes the lock while it generates. With true the proxy would
   # hold the lock during the whole answer and the LLM server would wait for it forever
   exclusive: false
+  # seconds for one request to a bot: the social action waits for the answer of the orchestrator (a RAG: up to 45 s,
+  # LLM_TIMEOUT of rasa.env 175)
+  timeout: 180

@@ -16,6 +16,21 @@ are not touched. After the load, the clients use the pair through the LLM server
 `llm` and `rag` together are accepted only when `llm` is the generator of the RAG (its section in servers.yaml):
 the model of the answers of a RAG is the one it was evaluated with.
 
+## Routing of the questions
+Every version of the demo goes through Rasa: ARI → Rasa → custom action → **orchestrator** → LLM server. The actions
+send `POST /chat` here (`LLM_URL=http://localhost:8040` in `config/rasa.env`), without naming RAG or model; the
+orchestrator adds the active pair (`"rag": "<rag>"`, or `"llm": "<llm>"` for a local model without RAG; nothing for
+`openai:`, the default of the LLM server) and forwards the request to the LLM server, whose reply goes back as it is.
+A request that names `rag` or `llm` itself (the questions about the scene: `"rag": false` with the image) is
+forwarded unchanged; without a pair ready the request goes to the default of the LLM server (ChatGPT).
+`POST /reset {"conversation_id"}` is forwarded too. `chat_timeout` (170 s): the wait for the LLM server.
+
+Cluster of two Sparks (section `cluster` of servers.yaml with a host): every RAG stays loaded on its Spark (started
+by `run_servers.bash`). `POST /load {"rag"}` only chooses the pair: it checks that the RAG answers (address of
+`llm.rag_servers`) and that its engine serves its model (Ollama: all on the GPU; vLLM: served), stops nothing and
+is immediate; `POST /unload` goes back to `default_llm` / `default_rag` (none: the default of the LLM server).
+`/status` has `"mode": "cluster"` (one Spark: `"one pair"`).
+
 ## Engines and services
 | Backend / service | Started with | Ready when | Stopped |
 |---|---|---|---|
