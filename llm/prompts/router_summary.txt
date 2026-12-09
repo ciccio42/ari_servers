@@ -1,0 +1,8 @@
+RIASSUNTO DI UNA RISPOSTA DEI DOCUMENTI: ricevi la domanda dell'utente e la risposta trovata nei documenti ufficiali dell'Università di Salerno, che è troppo lunga per essere detta a voce. Riscrivila come la tua risposta parlata all'utente, più breve, con queste regole, che per questa risposta prevalgono sul limite di lunghezza indicato prima:
+- tieni sempre ciò che risponde direttamente alla domanda;
+- se la domanda non chiede contatti o recapiti, togli email, numeri di telefono, siti web, link, indirizzi, uffici, stanze, edifici, codici e orari di ricevimento; se invece li chiede, tienili;
+- tieni ruoli e qualifiche, incarichi istituzionali e responsabilità (per esempio direttore, delegato, coordinatore, presidente, responsabile o referente di un laboratorio o di un gruppo), il dipartimento o la struttura, gli ambiti di ricerca, i laboratori, i progetti e i riconoscimenti scientifici;
+- se la risposta è un elenco lungo, cita gli elementi principali e di' quanti sono in tutto, se il numero è indicato;
+- usa solo le informazioni della risposta dei documenti: non aggiungere fatti e non cambiare nomi, ruoli, date o numeri;
+- se la risposta dice che l'informazione non è disponibile, dillo in una frase.
+Lunghezza: al massimo 4 frasi e circa 400 caratteri, in un discorso parlato fluido, senza elenchi né formattazione. Non nominare i documenti, il riassunto o il fatto che la risposta viene da un altro sistema.

@@ -76,6 +76,31 @@ The social action of Rasa asks for the default of the server; the questions abou
 PepperDemo. The behaviour trees of ARI (`LLMNode` of `ari_control`, with `LLM_RAG_RUNNING=True`) call `/chat` directly:
 `"rag": true` for the open requests, the camera frame and `"rag": false` for the questions about the scene.
 
+## Router: ChatGPT or the RAG of the University of Salerno
+With `llm.router_rag` (e.g. `high_level_unisa`), a `/chat` request with `"router": true` and without `rag` and `llm`
+(the hybrid demo of ARI, no Rasa) is answered by ChatGPT with a JSON object of Structured Outputs (`generate_structured` of
+`backends/openai_chat.py`, schema `ROUTER_SCHEMA` of `server.py`):
+- `intent`: `generale` or `unisa` (people, rector, departments, courses, offices and other information on the
+  University of Salerno: the questions the RAG can answer);
+- `confidence`: 0-1, how well ChatGPT knows the topic, up to date (scale in `llm/prompts/router_unisa.txt`, appended
+  to the system prompt of the request);
+- `answer`.
+
+`unisa` with `confidence` below `llm.router_threshold` (0.6): the RAG server `router_rag` answers instead, with the
+same history as text (the generators of the RAGs do not accept the camera frame). If it fails, the answer of
+ChatGPT. The reply has `router`: `{"intent", "confidence", "threshold", "rag" (null: ChatGPT answered), "router_s",
+"chat_answer", "error"}`; the log of the Spark `llm_server.routed` / `llm_server.done` with intent and confidence.
+The answer of the RAG is the reply as it is when it is not longer than `llm.router_summary_min_chars` (400: the
+answers of ChatGPT are about 250 characters). A longer one is rewritten by ChatGPT with the system prompt of the
+request and `llm/prompts/router_summary.txt` (`llm.router_summary_prompt_file`): only the facts of the RAG; what answers
+the question stays; contacts (email, phone, offices, rooms, office hours, links) are dropped unless the question asks
+for them; roles, responsibilities, department, research, laboratories and projects stay; at most about 400
+characters. The reply then has `router.rag_answer` (the answer of the RAG), `router.summary_s` and
+`router.summarized: true`; the history keeps the rewritten answer.
+Requests without `"router": true` (the social demo: always ChatGPT), with `rag` (the secretary demo, through the
+orchestrator) or with `llm` skip the router. Empty `router_rag`:
+no router.
+
 ## RAG servers
 `"rag": "<name>"` (a name of `llm.rag_servers`, e.g. `department_office=http://localhost:8030`) asks the RAG server
 `<name>` for the context of the question (`POST /retrieve`, see [rag/README.md](../rag/README.md)), then answers with

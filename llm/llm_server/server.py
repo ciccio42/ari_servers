@@ -24,6 +24,16 @@ machine (execution lock), during the generation.
                         "conversation_id", "history", "queue_s", "rag_s", "generate_s", "total_s"}
   POST /reset   {"conversation_id": "..."}: forgets its history. Reply {"reset": true|false}
 
+Router (llm.router_rag, e.g. high_level_unisa): a /chat request with "router": true and without "rag" and "llm"
+(the hybrid demo of ARI) is answered by the backend with an intent ("generale" or "unisa": the University of Salerno,
+its people, courses and offices), a confidence 0-1 of its knowledge of the topic and the answer. "unisa" with
+confidence below llm.router_threshold: the RAG server router_rag answers instead, with its own answer and the same
+history (its failure: the answer of the backend). The reply has "router": {"intent", "confidence", "threshold", "rag"
+(null: the backend answered), "router_s", "chat_answer", "error"}. Without "router": true, no router.
+An answer of the RAG longer than llm.router_summary_min_chars is rewritten by the backend (system prompt of the
+request + llm.router_summary_prompt_file): "router" then has "rag_answer" (the answer of the RAG), "summary_s" and
+"summarized": true, and the history keeps the rewritten answer, the one the user heard.
+
 Errors: 400 bad request, 501 backend not implemented or models not loaded, 502 the backend did not answer
 (e.g. OpenAI unreachable or key refused), 500 other failures. The server keeps running.
 
@@ -51,6 +61,17 @@ from .conversation import Conversations
 IMAGE_TTL_S = 600   # an uploaded image is used by the answer that follows within seconds
 IMAGE_MAX = 32      # images kept at most (the oldest go first)
 IMAGE_TYPES = {"image/webp", "image/jpeg", "image/png"}
+# answer of the backend when the router is on (llm.router_rag): strict JSON schema of Structured Outputs
+ROUTER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "intent": {"type": "string", "enum": ["generale", "unisa"]},
+        "confidence": {"type": "number"},
+        "answer": {"type": "string"},
+    },
+    "required": ["intent", "confidence", "answer"],
+    "additionalProperties": False,
+}
 # fields of POST /retrieve of the RAG servers used by this server; the others are the extra fields of the RAG
 # (filters, path, rewritten question, sources...): they go to rag_info in the reply
 RAG_REPLY_FIELDS = {"rag", "chunks", "system", "user", "answer", "drop_patterns", "retrieval_id", "generator",
@@ -111,6 +132,13 @@ class LLMService(HTTPService):
             self.system_prompt = workspace_path(cfg.system_prompt_file).read_text().strip().replace(
                 "{max_char}", str(cfg.max_char))
         self.conversations = Conversations(cfg.history_length, cfg.max_conversations)
+        self.router_prompt = None
+        if cfg.router_rag:
+            self.router_prompt = workspace_path(cfg.router_prompt_file).read_text().strip() if cfg.router_prompt_file else ""
+            self.router_summary_prompt = (workspace_path(cfg.router_summary_prompt_file).read_text().strip()
+                                          if cfg.router_summary_prompt_file else None)
+            if not hasattr(self.backend, "generate_structured"):
+                raise SystemExit(f"llm.router_rag needs a backend with structured answers (openai), not {self.backend.name}")
         self.rag_servers = rag.RagServers(cfg.rag_servers, cfg.rag_timeout)
         self.rag_backends = {}  # (backend, model, options) -> backend of the generator of a RAG server
         self._rag_backends_lock = threading.Lock()
@@ -127,6 +155,7 @@ class LLMService(HTTPService):
 
     def health(self) -> dict:
         return {**self.backend.describe(), "rag": self.cfg.rag, "rag_servers": self.rag_servers.urls,
+                "router": {"rag": self.cfg.router_rag, "threshold": self.cfg.router_threshold} if self.cfg.router_rag else None,
                 "loaded": self.loaded,
                 "conversations": len(self.conversations), "images": len(self.images)}
 
@@ -202,6 +231,10 @@ class LLMService(HTTPService):
             raise NotImplementedError("models not loaded (server started with --skip-load)")
         temperature = float(data.get("temperature", self.cfg.temperature))
         max_new_tokens = int(data.get("max_new_tokens", self.cfg.max_new_tokens))
+        if data.get("router") is True and "rag" not in data and not data.get("llm") and backend is self.backend:
+            if not self.cfg.router_rag:
+                raise HTTPError(400, "router requested but llm.router_rag is empty in the configuration")
+            return self._chat_routed(request, data, system, pending, conversation_id, temperature)
 
         with self.execution.hold() as waited:
             t_rag = time.perf_counter()
@@ -234,6 +267,88 @@ class LLMService(HTTPService):
              rag=use_rag, history=result["history"], words=len(reply.text.split()), queue_s=result["queue_s"],
              rag_s=result["rag_s"], generate_s=result["generate_s"], total_s=result["total_s"])
         return result
+
+    # --- router: the backend or the RAG server llm.router_rag
+
+    def _chat_routed(self, request, data: dict, system, pending: list, conversation_id, temperature: float) -> dict:
+        """Intent, confidence and answer of the backend; an "unisa" request it does not know well enough goes to the
+        RAG server llm.router_rag, which answers instead (same history)."""
+        messages = [{"role": "system", "content": "\n\n".join(x for x in (system, self.router_prompt) if x)}, *pending]
+        with self.execution.hold() as waited:
+            t_generate = time.perf_counter()
+            try:
+                routed, reply = self.backend.generate_structured(messages, ROUTER_SCHEMA, temperature=temperature,
+                                                                 timeout=self.cfg.timeout, name="routed_answer")
+            except backends.BackendError as e:
+                mark("llm_server", "failed", client=request.client_address[0], backend=self.backend.name, router=True,
+                     error=e)
+                raise HTTPError(502, str(e))
+            t_end = time.perf_counter()
+        intent = routed.get("intent")
+        try:
+            confidence = max(0.0, min(1.0, float(routed.get("confidence"))))
+        except (TypeError, ValueError):
+            confidence = 0.0
+        router = {"intent": intent, "confidence": round(confidence, 3), "threshold": self.cfg.router_threshold,
+                  "rag": None, "router_s": round(t_end - t_generate, 4), "chat_answer": reply.text}
+        if intent == "unisa" and confidence < self.cfg.router_threshold:
+            # text only: the camera frame of the social demo stays with ChatGPT (the generators of the RAGs, e.g.
+            # vLLM, do not accept images), also in the history committed by the RAG
+            text_pending = [{"role": m["role"], "content": backends.text_of(m)} for m in pending]
+            try:
+                result = self._chat_rag_server(request, data, self.cfg.router_rag, conversation_id, text_pending)
+            except HTTPError as e:  # the RAG server failed: the answer of the backend
+                router["error"] = str(e)
+                self.log.warning("router: %s failed, answer of %s: %s", self.cfg.router_rag, self.backend.name, e)
+            else:
+                router["rag"] = self.cfg.router_rag
+                router["summarized"] = False
+                if self.router_summary_prompt and len(result["text"]) > self.cfg.router_summary_min_chars:
+                    self._summarize_rag_answer(request, result, router, system, text_pending, conversation_id,
+                                               temperature)
+                result["router"] = router
+                mark("llm_server", "routed", client=request.client_address[0], intent=intent, confidence=confidence,
+                     rag=self.cfg.router_rag, router_s=router["router_s"], summarized=router["summarized"],
+                     summary_s=router.get("summary_s"), rag_chars=len(router.get("rag_answer") or result["text"]),
+                     chars=len(result["text"]), total_s=result["total_s"])
+                return result
+        if conversation_id is not None:
+            self.conversations.commit(conversation_id, pending, reply.text)
+        result = {"text": reply.text, "model": reply.model, "served_model": reply.served_model, "rag": False,
+                  "chunks": [], "conversation_id": conversation_id, "history": len(pending) - 1,
+                  "queue_s": round(waited, 4), "rag_s": 0.0, "generate_s": round(t_end - t_generate, 4),
+                  "total_s": round(time.perf_counter() - request.t_in, 4), "router": router}
+        mark("llm_server", "done", client=request.client_address[0], backend=self.backend.name, model=reply.model,
+             rag=False, intent=intent, confidence=confidence, routed=False, history=result["history"],
+             words=len(reply.text.split()), queue_s=result["queue_s"], generate_s=result["generate_s"],
+             total_s=result["total_s"])
+        return result
+
+    def _summarize_rag_answer(self, request, result: dict, router: dict, system, pending: list, conversation_id,
+                              temperature: float) -> None:
+        """The (long) answer of the RAG rewritten by the backend with the system prompt of the request and
+        llm.router_summary_prompt_file, from the facts of the RAG only. On failure the answer of the RAG stays."""
+        question = backends.text_of(pending[-1]).strip()
+        messages = [{"role": "system", "content": "\n\n".join(x for x in (system, self.router_summary_prompt) if x)},
+                    {"role": "user", "content": f"Domanda dell'utente: {question}\n\n"
+                                                f"Risposta trovata nei documenti dell'Università di Salerno:\n{result['text']}"}]
+        with self.execution.hold():
+            t_start = time.perf_counter()
+            try:
+                reply = self.backend.generate(messages, rag=False, temperature=temperature,
+                                              max_new_tokens=self.cfg.max_new_tokens, timeout=self.cfg.timeout)
+            except backends.BackendError as e:
+                router["summary_error"] = str(e)
+                self.log.warning("router: summary of the answer of %s failed: %s", self.cfg.router_rag, e)
+                return
+            summary_s = time.perf_counter() - t_start
+        if not reply.text.strip():
+            return
+        router.update(rag_answer=result["text"], summary_s=round(summary_s, 4), summarized=True)
+        result["text"] = reply.text.strip()
+        result["total_s"] = round(time.perf_counter() - request.t_in, 4)
+        if conversation_id is not None:  # the history keeps what the user heard
+            self.conversations.commit(conversation_id, pending, result["text"])
 
     # --- RAG servers (rag/<name>): "rag": "<name>"
 

@@ -11,6 +11,7 @@ The model is LLMConfig.model (llm.model). The other parameters are in the sectio
 or OPENAI_<FIELD> (the variables of the actions of Rasa: OPENAI_VECTOR_STORE_ID, OPENAI_RAG_MODEL, ...).
 The key only from the environment: OPENAI_API_KEY (config/secrets.env), never in a file of the repository.
 """
+import json
 import logging
 import os
 import re
@@ -167,6 +168,48 @@ class ChatGPTBackend(ChatBackend):
         text = self._BACK_PATTERN.sub("", text)
         text = self._CITE_PATTERN.sub("", text)
         return self._NEW_LINE_PATTERN.sub("", text)
+
+    def generate_structured(self, messages: List[Message], schema: dict, *, temperature: float, timeout: float,
+                            name: str = "answer"):
+        """Answer as a JSON object that follows `schema` (Structured Outputs of Chat Completions, strict): (the object,
+        Reply with its "answer" as text). Same attempts as generate(). Raises BackendError."""
+        from openai import APIConnectionError, InternalServerError
+
+        model = self.cfg.model
+        if is_reasoning_model(model):
+            extra = {"reasoning_effort": self.openai.reasoning_effort}
+        else:
+            extra = {"temperature": temperature} if temperature is not None else {}
+        response_format = {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}}
+        start = time.time()
+        mark("openai", "request", model=model, file_search=False, structured=True)
+        content, served, error = "", None, "no answer"
+        for attempt in range(1 + self.openai.max_retries):
+            remaining = timeout - (time.time() - start)
+            try:
+                response = self._client.chat.completions.create(model=model, messages=messages, timeout=remaining,
+                                                                response_format=response_format, **extra)
+                content, served = response.choices[0].message.content, getattr(response, "model", None)
+                break
+            except (InternalServerError, APIConnectionError) as e:  # APIConnectionError includes the timeouts
+                error = str(e)
+                log.error("OpenAI request failed (attempt %d): %s", attempt + 1, e)
+                if timeout - (time.time() - start) < self.openai.min_retry_time:
+                    break
+            except Exception as e:  # authentication, bad request...: a new attempt would fail too
+                error = str(e)
+                log.error("OpenAI request failed: %s", e)
+                break
+        mark("openai", "reply", model=model, served_model=served, file_search=False, structured=True,
+             chars=len(content or ""), attempts=attempt + 1, elapsed_s=round(time.time() - start, 3))
+        if not content:
+            raise BackendError(f"OpenAI: {error}")
+        try:
+            data = json.loads(content)
+        except ValueError:
+            raise BackendError(f"OpenAI: the answer is not JSON: {content[:200]}")
+        text = self._filter_text(str(data.get("answer") or ""))
+        return data, Reply(text=text, model=model, served_model=served, rag=False, attempts=attempt + 1)
 
     def generate(self, messages: List[Message], *, rag: bool, temperature: float, max_new_tokens: int,
                  timeout: float) -> Reply:

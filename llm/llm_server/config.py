@@ -33,6 +33,18 @@ class LLMConfig:
     rag_servers: str = "department_office=http://localhost:8030"
     rag_timeout: float = 120.0  # seconds for the retrieval of a RAG server (its queue included)
     max_body_mb: int = 16  # the requests can carry an image (base64)
+    # Router of the requests with "router": true and without "rag" and "llm" (the hybrid demo of ARI): the backend (ChatGPT) answers with
+    # {"intent": "generale" | "unisa", "confidence": 0-1, "answer"}; an "unisa" request with confidence below
+    # router_threshold is answered by the RAG server router_rag instead (if it fails: the answer of the backend).
+    # Empty router_rag: no router. Only backends with generate_structured (openai)
+    router_rag: str = ""
+    router_threshold: float = 0.6
+    router_prompt_file: Optional[str] = "llm/prompts/router_unisa.txt"  # appended to the system prompt
+    # an answer of router_rag longer than router_summary_min_chars is rewritten by the backend with the system prompt
+    # of the request and router_summary_prompt_file (only the facts of the RAG; contacts dropped unless asked, roles,
+    # responsibilities and scientific information kept); a shorter one stays as it is. None: never rewritten
+    router_summary_prompt_file: Optional[str] = "llm/prompts/router_summary.txt"
+    router_summary_min_chars: int = 400
 
 
 def load(argv=None) -> LLMConfig:

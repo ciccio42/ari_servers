@@ -21,7 +21,9 @@ cluster:
   name: saggese                    # its servers on the command line: bash run_servers.bash logs saggese:ollama
   dir: ARI-DEMO/ari_servers
   # orchestrator: routes the questions of Rasa to the active pair; in the cluster /load only chooses it, stops nothing
-  local: [whisper, ollama, rag_department, vllm_reranker, rag_high_level_unisa, rag_department_office, llm, tts, rasa,
+  # rasa removed (03/12/2026): ARI sends the requests to the orchestrator directly, no intent recognition. To go back:
+  # put rasa again in this list (after tts) and bash run_servers.bash start rasa
+  local: [whisper, ollama, rag_department, vllm_reranker, rag_high_level_unisa, rag_department_office, llm, tts,
           orchestrator]
   # the vLLM engine first: it needs gpu_memory_utilization x total + reserve_gb of memory available when it starts
   remote: [vllm, ollama]
@@ -61,6 +63,17 @@ llm:
   # system prompt and its model (the generator of section rag_<name>, e.g. Ollama with qwen3.6). Cluster: the RAGs of
   # the second Spark at cluster.host
   rag_servers: "department_office=http://localhost:8030, high_level_unisa=http://localhost:8031, department=http://localhost:8032"
+  # Router (03/12/2026) of the requests with "router": true (hybrid demo of ARI, no Rasa): ChatGPT gives intent
+  # (generale | unisa), confidence 0-1 and answer (prompt router_prompt_file); an unisa request with confidence below
+  # router_threshold is answered by the RAG router_rag, with its own answer. Empty router_rag: no router
+  router_rag: high_level_unisa
+  router_threshold: 0.6
+  router_prompt_file: llm/prompts/router_unisa.txt
+  # an answer of router_rag longer than router_summary_min_chars (the answers of ChatGPT: about max_char of ARI, 250)
+  # is rewritten by ChatGPT: contacts dropped unless asked, roles, responsibilities and research kept. Empty
+  # router_summary_prompt_file: the answer of the RAG as it is
+  router_summary_prompt_file: llm/prompts/router_summary.txt
+  router_summary_min_chars: 400
 
 # <TTS_PORT>: text to speech (Piper) for the behaviour trees of ARI: POST /synthesize -> WAV. Env TTS_<FIELD>
 tts:
